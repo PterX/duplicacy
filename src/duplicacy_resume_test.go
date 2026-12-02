@@ -1327,3 +1327,314 @@ func TestWebDAVMoveFileChecksDestinationFirst(t *testing.T) {
 		t.Fatalf("expected chunk3 moved to chunk3.fsl, got srcExists=%v dstExists=%v", src3Exists, dst3Exists)
 	}
 }
+
+func TestWebDAVStorageOSSSignedProxyAndRedirect(t *testing.T) {
+	setTestingT(t)
+	origMkdirDelay := webdavMkdirDelay
+	origRetryBase := webdavRetryBaseMs
+	webdavMkdirDelay = time.Millisecond
+	webdavRetryBaseMs = 1
+	defer func() {
+		webdavMkdirDelay = origMkdirDelay
+		webdavRetryBaseMs = origRetryBase
+	}()
+
+	payload := []byte("config-bytes")
+	var serverURL string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path)
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case "PUT":
+			if r.Header.Get("Content-Type") != "application/octet-stream" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case "GET":
+			// Simulate OSS-signed local proxy: reject GET if Content-Type is non-empty
+			if strings.HasPrefix(r.URL.Path, "/dav/quark/") {
+				if r.Header.Get("Content-Type") != "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				w.Write(payload)
+				return
+			}
+			// Simulate regular non-OSS WebDAV path: still receives application/octet-stream,
+			// unless 302 redirected to an OSS presigned URL.
+			if r.URL.Path == "/dav/other/redirect_oss" {
+				if r.Header.Get("Content-Type") != "application/octet-stream" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				http.Redirect(w, r, serverURL+"/oss_signed?OSSAccessKeyId=test&Signature=abc", http.StatusFound)
+				return
+			}
+			if r.URL.Path == "/oss_signed" {
+				if r.Header.Get("Content-Type") != "" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				w.Write(payload)
+				return
+			}
+			if r.URL.Path == "/dav/other/config" || r.URL.Path == "/dav/onedrive/backup/quark/config" {
+				if r.Header.Get("Content-Type") != "application/octet-stream" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				w.Write(payload)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+	serverURL = ts.URL
+
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+
+	// 1. OSS-signed proxy path (e.g., quark) omits Content-Type on GET, keeps it on PUT.
+	quarkStorage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/quark/backup/dbx", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage(quark) failed: %v", err)
+	}
+	if err := quarkStorage.UploadFile(0, "config", payload); err != nil {
+		t.Fatalf("UploadFile(quark) failed: %v", err)
+	}
+	config := CreateConfig()
+	chunk := CreateChunk(config, true)
+	chunk.Reset(false)
+	if err := quarkStorage.DownloadFile(0, "config", chunk); err != nil {
+		t.Fatalf("DownloadFile(quark) failed (expected no Content-Type header): %v", err)
+	}
+	if !bytes.Equal(chunk.GetBytes(), payload) {
+		t.Fatalf("got %q, want %q", chunk.GetBytes(), payload)
+	}
+
+	// 2. Non-OSS WebDAV path keeps existing Content-Type behavior, and strips Content-Type on 302 to OSS signed URL.
+	otherStorage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/other", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage(other) failed: %v", err)
+	}
+	chunk.Reset(false)
+	if err := otherStorage.DownloadFile(0, "config", chunk); err != nil {
+		t.Fatalf("DownloadFile(other) failed: %v", err)
+	}
+	chunk.Reset(false)
+	if err := otherStorage.DownloadFile(0, "redirect_oss", chunk); err != nil {
+		t.Fatalf("DownloadFile(redirect_oss) failed: %v", err)
+	}
+
+	// 3. Deep directory with the same name (e.g., /dav/onedrive/backup/quark) must NOT be misclassified.
+	deepStorage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/onedrive/backup/quark", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage(deep) failed: %v", err)
+	}
+	chunk.Reset(false)
+	if err := deepStorage.DownloadFile(0, "config", chunk); err != nil {
+		t.Fatalf("DownloadFile(deep) failed (expected Content-Type preserved): %v", err)
+	}
+}
+
+func TestWebDAVStorageCloudDriveUploadResilience(t *testing.T) {
+	setTestingT(t)
+	origMkdirDelay := webdavMkdirDelay
+	origRetryBase := webdavRetryBaseMs
+	origRateLimitBase := webdavRateLimitBaseMs
+	webdavMkdirDelay = time.Millisecond
+	webdavRetryBaseMs = 1
+	webdavRateLimitBaseMs = 1
+	defer func() {
+		webdavMkdirDelay = origMkdirDelay
+		webdavRetryBaseMs = origRetryBase
+		webdavRateLimitBaseMs = origRateLimitBase
+	}()
+
+	var mu sync.Mutex
+	dirs := map[string]bool{
+		"/dav/quark/backup/dbx":           true,
+		"/dav/quark/backup/dbx/snapshots": true,
+		"/dav/quark/backup/dbx/chunks":    true,
+		"/dav/quark/backup/dbx/chunks/aa": true, // pre-existing chunk subdir
+	}
+	files := map[string][]byte{}
+	var putChunk1Calls int32
+	var putChunk2Calls int32
+	var mkcolAaCalls int32
+	var mkcol4bCalls int32
+	var propfindMissingDirCalls int32
+	rateLimitAaOnce := int32(0)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := strings.TrimRight(r.URL.Path, "/")
+		switch r.Method {
+		case "PROPFIND":
+			if strings.HasPrefix(cleanPath, "/dav/quark/backup/dbx/chunks/95/") {
+				atomic.AddInt32(&propfindMissingDirCalls, 1)
+			}
+			mu.Lock()
+			isDir := dirs[cleanPath]
+			fileData, isFile := files[cleanPath]
+			mu.Unlock()
+
+			if isDir {
+				w.WriteHeader(http.StatusMultiStatus)
+				if cleanPath == "/dav/quark/backup/dbx/chunks" && r.Header.Get("Depth") == "1" {
+					fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`+
+						`<D:response><D:href>/dav/quark/backup/dbx/chunks/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`+
+						`<D:response><D:href>/dav/quark/backup/dbx/chunks/aa/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`+
+						`</D:multistatus>`)
+					return
+				}
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path)
+				return
+			}
+			if isFile {
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype></D:resourcetype><D:getcontentlength>%d</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path, len(fileData))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+
+		case "MKCOL":
+			if cleanPath == "/dav/quark/backup/dbx/chunks/aa" {
+				atomic.AddInt32(&mkcolAaCalls, 1)
+			}
+			if cleanPath == "/dav/quark/backup/dbx/chunks/4b" {
+				n := atomic.AddInt32(&mkcol4bCalls, 1)
+				// Simulate first MKCOL succeeding at API level, but parent listing initially missing until second MKCOL
+				if n >= 2 {
+					mu.Lock()
+					dirs[cleanPath] = true
+					mu.Unlock()
+				}
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			mu.Lock()
+			already := dirs[cleanPath]
+			dirs[cleanPath] = true
+			mu.Unlock()
+			if already {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+
+		case "PUT":
+			body, _ := io.ReadAll(r.Body)
+			parent := cleanPath[:strings.LastIndex(cleanPath, "/")]
+			mu.Lock()
+			parentExists := dirs[parent]
+			mu.Unlock()
+			if !parentExists {
+				w.WriteHeader(http.StatusConflict) // 409 when parent dir is not yet visible
+				return
+			}
+			if strings.HasSuffix(cleanPath, "/chunks/aa/chunk1") {
+				n := atomic.AddInt32(&putChunk1Calls, 1)
+				mu.Lock()
+				files[cleanPath] = body
+				mu.Unlock()
+				if n == 1 {
+					// Simulate OpenList post-PUT ETag lookup 500 even though file was stored
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if strings.HasSuffix(cleanPath, "/chunks/4b/chunk2") {
+				atomic.AddInt32(&putChunk2Calls, 1)
+				mu.Lock()
+				files[cleanPath] = body
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			if strings.HasSuffix(cleanPath, "/chunks/aa/rate_limited_chunk") {
+				if atomic.AddInt32(&rateLimitAaOnce, 1) == 1 {
+					// Simulate transient 409 rate-limit on an already-confirmed directory chunks/aa
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				mu.Lock()
+				files[cleanPath] = body
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	storage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/quark/backup/dbx", true, 4)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage failed: %v", err)
+	}
+
+	// 1. Pre-warmed chunks/aa from ListFiles("chunks") must NOT trigger MKCOL, and fake 500 after upload
+	// must be detected via PROPFIND size match without re-uploading a second time.
+	data1 := []byte("encrypted-chunk-payload-1234567890")
+	if err := storage.UploadFile(0, "chunks/aa/chunk1", data1); err != nil {
+		t.Fatalf("UploadFile(chunk1) failed on fake 500: %v", err)
+	}
+	if got := atomic.LoadInt32(&mkcolAaCalls); got != 0 {
+		t.Fatalf("expected 0 MKCOL calls for pre-warmed chunks/aa, got %d", got)
+	}
+	if got := atomic.LoadInt32(&putChunk1Calls); got != 1 {
+		t.Fatalf("expected exactly 1 PUT call when file exists with matching size after 500, got %d", got)
+	}
+
+	// 2. PUT receiving 409 due to invisible newly-created parent dir chunks/4b invalidates directoryCache,
+	// re-issues MKCOL, and succeeds on retry.
+	data2 := []byte("chunk2-payload")
+	if err := storage.UploadFile(0, "chunks/4b/chunk2", data2); err != nil {
+		t.Fatalf("UploadFile(chunk2) failed after 409 recovery: %v", err)
+	}
+	if got := atomic.LoadInt32(&mkcol4bCalls); got < 2 {
+		t.Fatalf("expected MKCOL to be re-issued after 409, got %d calls", got)
+	}
+	if got := atomic.LoadInt32(&putChunk2Calls); got != 1 {
+		t.Fatalf("expected 1 successful PUT after parent became visible, got %d", got)
+	}
+
+	// 3. GetFileInfo on a chunk under an uncreated chunks/95 subdir skips network PROPFIND completely.
+	exist, _, _, err := storage.GetFileInfo(0, "chunks/95/nonexistent_chunk")
+	if err != nil || exist {
+		t.Fatalf("expected exist=false, err=nil for uncreated subdir, got exist=%v err=%v", exist, err)
+	}
+	if got := atomic.LoadInt32(&propfindMissingDirCalls); got != 0 {
+		t.Fatalf("expected 0 PROPFIND requests for uncreated chunks/95 subdir, got %d", got)
+	}
+
+	// 4. Transient 409 rate-limit on already-confirmed chunks/aa retries PUT cleanly without MKCOL storm.
+	if err := storage.UploadFile(0, "chunks/aa/rate_limited_chunk", data2); err != nil {
+		t.Fatalf("UploadFile(rate_limited_chunk) failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&mkcolAaCalls); got != 0 {
+		t.Fatalf("expected 0 MKCOL calls when confirmed dir chunks/aa hits transient 409, got %d", got)
+	}
+}

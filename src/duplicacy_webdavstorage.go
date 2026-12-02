@@ -36,9 +36,17 @@ type WebDAVStorage struct {
 
 	client             *http.Client
 	threads            int
-	directoryCache     map[string]int // stores directories known to exist by this backend
+	directoryCache     map[string]int // 1 = newly created, 2 = confirmed existing on remote
 	directoryCacheLock sync.Mutex     // lock for accessing directoryCache
+	mkdirLock          sync.Mutex     // serializes MKCOL calls to avoid concurrent folder creation races
+	chunksDirListed    bool           // true once initial ListFiles("chunks") has populated existing subdirs
 }
+
+var (
+	webdavRetryBaseMs     = 500
+	webdavRateLimitBaseMs = 2500
+	webdavMkdirDelay      = 2000 * time.Millisecond
+)
 
 var (
 	errWebDAVAuthorizationFailure = errors.New("Authentication failed")
@@ -76,11 +84,14 @@ func CreateWebDAVStorage(host string, port int, username string, password string
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
 		}
-		// fix aliyunpan 302
+		// fix aliyunpan 302 and OSS/S3 presigned redirect headers
 		// LOG_INFO("debug", "Request: %s", req.URL.Host)
-		if strings.Contains(req.URL.Host, "aliyundrive") {
+		if strings.Contains(req.URL.Host, "aliyundrive") || strings.Contains(req.URL.Host, "alipan") {
 			req.Header.Set("Referer", "https://www.aliyundrive.com/")
+		}
+		if isOSSOrS3SignedURL(req.URL.Host, req.URL.RawQuery) {
 			req.Header.Del("Authorization")
+			req.Header.Del("Content-Type")
 		}
 		return nil
 	}
@@ -100,10 +111,63 @@ func CreateWebDAVStorage(host string, port int, username string, password string
 	for _, dir := range []string{"snapshots", "chunks"} {
 		storage.CreateDirectory(0, dir)
 	}
+	if storage.isCloudDriveProxy() {
+		// Pre-warm existing chunk subdirectories so we don't issue redundant MKCOL or PROPFIND requests.
+		if _, _, listErr := storage.ListFiles(0, "chunks"); listErr == nil {
+			storage.chunksDirListed = true
+		}
+	}
 
 	storage.DerivedStorage = storage
 	storage.SetDefaultNestingLevels([]int{0}, 0)
 	return storage, nil
+}
+
+func isOSSOrS3SignedURL(rawHost string, rawQuery string) bool {
+	host := strings.ToLower(rawHost)
+	query := strings.ToLower(rawQuery)
+	if strings.Contains(query, "ossaccesskeyid=") ||
+		strings.Contains(query, "x-oss-signature=") ||
+		strings.Contains(query, "x-amz-signature=") ||
+		strings.Contains(query, "awsaccesskeyid=") ||
+		strings.Contains(query, "q-signature=") {
+		return true
+	}
+	return strings.Contains(host, "aliyundrive") ||
+		strings.Contains(host, "alipan") ||
+		strings.Contains(host, "aliyuncs.com") ||
+		strings.Contains(host, "alikunlun.com") ||
+		strings.Contains(host, "amazonaws.com") ||
+		strings.Contains(host, "myqcloud.com")
+}
+
+func (storage *WebDAVStorage) firstMountDir() string {
+	trimmed := strings.Trim(strings.ToLower(storage.storageDir), "/")
+	if trimmed == "" {
+		return ""
+	}
+	segs := strings.Split(trimmed, "/")
+	firstDir := segs[0]
+	if (firstDir == "dav" || firstDir == "webdav") && len(segs) > 1 {
+		firstDir = segs[1]
+	}
+	return firstDir
+}
+
+func (storage *WebDAVStorage) isOSSOrS3SignedProxy() bool {
+	switch storage.firstMountDir() {
+	case "quark", "aliyun", "aliyundrive", "alipan", "oss", "s3", "cos", "minio":
+		return true
+	}
+	return false
+}
+
+func (storage *WebDAVStorage) isCloudDriveProxy() bool {
+	switch storage.firstMountDir() {
+	case "quark", "aliyun", "aliyundrive", "alipan", "baidu", "google", "onedrive", "oss", "s3", "cos", "minio":
+		return true
+	}
+	return false
 }
 
 func (storage *WebDAVStorage) createConnectionString(uri string) string {
@@ -123,10 +187,28 @@ func (storage *WebDAVStorage) createConnectionString(uri string) string {
 }
 
 func (storage *WebDAVStorage) retry(backoff int) int {
-	delay := rand.Intn(backoff*500) + backoff*500
+	return storage.retryWithBase(backoff, webdavRetryBaseMs)
+}
+
+func (storage *WebDAVStorage) retryWithBase(backoff int, baseMs int) int {
+	if baseMs <= 0 {
+		baseMs = 1
+	}
+	delay := rand.Intn(backoff*baseMs) + backoff*baseMs
 	time.Sleep(time.Duration(delay) * time.Millisecond)
 	backoff *= 2
 	return backoff
+}
+
+func (storage *WebDAVStorage) markParentConfirmed(uri string) {
+	if slash := strings.LastIndex(uri, "/"); slash > 0 {
+		parent := strings.TrimRight(uri[:slash], "/")
+		if parent != "" {
+			storage.directoryCacheLock.Lock()
+			storage.directoryCache[parent] = 2
+			storage.directoryCacheLock.Unlock()
+		}
+	}
 }
 
 func (storage *WebDAVStorage) sendRequest(method string, uri string, depth int, data []byte, extraHeaders ...map[string]string) (io.ReadCloser, http.Header, error) {
@@ -137,6 +219,7 @@ func (storage *WebDAVStorage) sendRequest(method string, uri string, depth int, 
 func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, depth int, data []byte, extraHeaders ...map[string]string) (io.ReadCloser, http.Header, int, error) {
 
 	backoff := 1
+	retriedParentMkcol := false
 	for i := 0; i < 8; i++ {
 
 		var dataReader io.Reader
@@ -157,6 +240,8 @@ func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, d
 			headers["Destination"] = storage.createConnectionString(string(data))
 			headers["Content-Type"] = "application/octet-stream"
 			dataReader = bytes.NewReader([]byte(""))
+		} else if method == "GET" && storage.isOSSOrS3SignedProxy() {
+			dataReader = nil
 		} else {
 			headers["Content-Type"] = "application/octet-stream"
 			dataReader = bytes.NewReader(data)
@@ -196,6 +281,9 @@ func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, d
 		}
 
 		if response.StatusCode < 300 {
+			if method == "PUT" {
+				storage.markParentConfirmed(uri)
+			}
 			return response.Body, response.Header, response.StatusCode, nil
 		}
 
@@ -212,17 +300,59 @@ func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, d
 				return nil, nil, response.StatusCode, errWebDAVNotExist
 			}
 		} else if response.StatusCode == 405 {
-			return nil, nil, response.StatusCode, errWebDAVMethodNotAllowed
+			if method != "PUT" || !storage.isCloudDriveProxy() {
+				return nil, nil, response.StatusCode, errWebDAVMethodNotAllowed
+			}
 		} else if response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 			return nil, nil, response.StatusCode, ErrRangeNotSatisfiable
 		}
-		LOG_INFO("WEBDAV_RETRY", "URL request '%s %s' returned status code %d", method, uri, response.StatusCode)
-		backoff = storage.retry(backoff)
+		if storage.isCloudDriveProxy() && (response.StatusCode == 409 || response.StatusCode == 429 || response.StatusCode == 503) {
+			backoff = storage.retryWithBase(backoff, webdavRateLimitBaseMs)
+		} else {
+			backoff = storage.retry(backoff)
+		}
 		if method == "MOVE" {
 			if exist, _, _, checkErr := storage.GetFileInfo(0, string(data)); checkErr == nil && exist {
 				return nil, nil, response.StatusCode, errWebDAVDestinationExists
 			}
+		} else if method == "PUT" && storage.isCloudDriveProxy() {
+			if response.StatusCode >= 500 || response.StatusCode == 405 {
+				// Cloud drive proxies (e.g., OpenList + Quark) may return 500 on post-PUT ETag lookup
+				// due to eventual consistency even though the upload already succeeded.
+				if exist, isDir, size, checkErr := storage.GetFileInfo(0, uri); checkErr == nil && exist && !isDir && size == int64(len(data)) {
+					storage.markParentConfirmed(uri)
+					LOG_TRACE("WEBDAV_PUT", "File %s (size %d) already exists after PUT status %d; skipping retry",
+						uri, size, response.StatusCode)
+					return ioutil.NopCloser(bytes.NewReader(nil)), response.Header, http.StatusCreated, nil
+				}
+			} else if (response.StatusCode == 404 || response.StatusCode == 409) && !retriedParentMkcol {
+				// Only re-issue MKCOL once if the parent directory has NOT already been confirmed to exist.
+				// If the parent is already confirmed (state == 2), 409 is API rate-limiting so avoid MKCOL storms.
+				if slash := strings.LastIndex(uri, "/"); slash > 0 {
+					parent := strings.TrimRight(uri[:slash], "/")
+					if parent != "" {
+						storage.directoryCacheLock.Lock()
+						state := storage.directoryCache[parent]
+						if state < 2 {
+							delete(storage.directoryCache, parent)
+						}
+						storage.directoryCacheLock.Unlock()
+						if state < 2 {
+							retriedParentMkcol = true
+							storage.CreateDirectory(0, parent)
+						}
+					}
+				}
+			}
+		} else if method == "MKCOL" && storage.isCloudDriveProxy() && response.StatusCode >= 500 {
+			// If MKCOL returned 5xx after actually creating the directory, check once before retrying.
+			if existDir, isDir, _, checkErr := storage.GetFileInfo(0, uri); checkErr == nil && existDir && isDir {
+				LOG_TRACE("WEBDAV_MKDIR", "Directory %s already exists after MKCOL status %d; skipping retry",
+					uri, response.StatusCode)
+				return ioutil.NopCloser(bytes.NewReader(nil)), response.Header, http.StatusCreated, nil
+			}
 		}
+		LOG_INFO("WEBDAV_RETRY", "URL request '%s %s' returned status code %d", method, uri, response.StatusCode)
 	}
 	return nil, nil, 0, errWebDAVMaximumBackoff
 }
@@ -353,9 +483,9 @@ func (storage *WebDAVStorage) ListFiles(threadIndex int, dir string) (files []st
 			files = append(files, file)
 			sizes = append(sizes, int64(0))
 
-			// Add the directory to the directory cache
+			// Add the directory to the directory cache as confirmed existing (state = 2)
 			storage.directoryCacheLock.Lock()
-			storage.directoryCache[dir + file] = 1
+			storage.directoryCache[strings.TrimRight(dir+file, "/")] = 2
 			storage.directoryCacheLock.Unlock()
 
 		}
@@ -366,6 +496,18 @@ func (storage *WebDAVStorage) ListFiles(threadIndex int, dir string) (files []st
 
 // GetFileInfo returns the information about the file or directory at 'filePath'.
 func (storage *WebDAVStorage) GetFileInfo(threadIndex int, filePath string) (exist bool, isDir bool, size int64, err error) {
+	if storage.chunksDirListed && strings.HasPrefix(filePath, "chunks/") {
+		if slash := strings.LastIndex(filePath, "/"); slash > len("chunks") {
+			parent := filePath[:slash]
+			storage.directoryCacheLock.Lock()
+			_, parentExists := storage.directoryCache[parent]
+			storage.directoryCacheLock.Unlock()
+			if !parentExists {
+				// Parent chunk subdirectory hasn't been created yet, so the chunk cannot exist; save a PROPFIND call.
+				return false, false, 0, nil
+			}
+		}
+	}
 
 	properties, err := storage.getProperties(filePath, 0, "getcontentlength", "resourcetype")
 	if err != nil {
@@ -465,15 +607,33 @@ func (storage *WebDAVStorage) CreateDirectory(threadIndex int, dir string) (err 
 	// If there is an error in creating the parent directory, proceed anyway
 	storage.createParentDirectory(threadIndex, dir)
 
+	storage.mkdirLock.Lock()
+	defer storage.mkdirLock.Unlock()
+
+	storage.directoryCacheLock.Lock()
+	_, exist = storage.directoryCache[dir]
+	storage.directoryCacheLock.Unlock()
+	if exist {
+		return nil
+	}
+
 	readCloser, _, err := storage.sendRequest("MKCOL", dir, 0, []byte(""))
 	if err != nil {
 		if err == errWebDAVMethodNotAllowed || err == errWebDAVMovedPermanently || err == io.EOF {
 			// We simply ignore these errors and assume that the directory already exists
 			LOG_TRACE("WEBDAV_MKDIR", "Can't create directory %s: %v; error ignored", dir, err)
 			storage.directoryCacheLock.Lock()
-			storage.directoryCache[dir] = 1
+			storage.directoryCache[dir] = 2
 			storage.directoryCacheLock.Unlock()
 			return nil
+		}
+		if storage.isCloudDriveProxy() {
+			if existDir, isDir, _, checkErr := storage.GetFileInfo(0, dir); checkErr == nil && existDir && isDir {
+				storage.directoryCacheLock.Lock()
+				storage.directoryCache[dir] = 1
+				storage.directoryCacheLock.Unlock()
+				return nil
+			}
 		}
 		return err
 	}
@@ -483,6 +643,11 @@ func (storage *WebDAVStorage) CreateDirectory(threadIndex int, dir string) (err 
 	storage.directoryCacheLock.Lock()
 	storage.directoryCache[dir] = 1
 	storage.directoryCacheLock.Unlock()
+
+	if storage.isCloudDriveProxy() && webdavMkdirDelay > 0 {
+		// Allow eventually consistent cloud drives (e.g., Quark) to make the new directory visible before PUT.
+		time.Sleep(webdavMkdirDelay)
+	}
 	return nil
 }
 
