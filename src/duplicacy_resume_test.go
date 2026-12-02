@@ -1188,3 +1188,142 @@ func TestRestoreResumeMultiThreadTrailingSkippedFilesNoDeadlock(t *testing.T) {
 		}
 	}
 }
+
+func TestWebDAVMoveFileChecksDestinationFirst(t *testing.T) {
+	setTestingT(t)
+
+	var mu sync.Mutex
+	files := map[string][]byte{
+		"/root/chunks/fd/chunk1":     []byte("data1"),
+		"/root/chunks/fd/chunk1.fsl": []byte("data1"),
+		"/root/chunks/fd/chunk2":     []byte("data2"),
+		"/root/chunks/fd/chunk3":     []byte("data3"),
+	}
+	dirs := map[string]bool{
+		"/root":           true,
+		"/root/":          true,
+		"/root/snapshots": true,
+		"/root/chunks":    true,
+		"/root/chunks/fd": true,
+	}
+
+	var moveCalls int32
+	var deleteCalls int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch r.Method {
+		case "PROPFIND":
+			cleanPath := strings.TrimSuffix(r.URL.Path, "/")
+			if cleanPath == "" {
+				cleanPath = "/"
+			}
+			if dirs[r.URL.Path] || dirs[cleanPath] {
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path)
+				return
+			}
+			if data, ok := files[r.URL.Path]; ok {
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path, len(data))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case "MKCOL":
+			dirs[strings.TrimSuffix(r.URL.Path, "/")] = true
+			w.WriteHeader(http.StatusCreated)
+		case "DELETE":
+			atomic.AddInt32(&deleteCalls, 1)
+			if _, ok := files[r.URL.Path]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			delete(files, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		case "MOVE":
+			atomic.AddInt32(&moveCalls, 1)
+			destURL, err := url.Parse(r.Header.Get("Destination"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			data, ok := files[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if r.URL.Path == "/root/chunks/fd/chunk2" {
+				// Simulate OpenList creating destination on cloud drive then returning 500.
+				files[destURL.Path] = data
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			files[destURL.Path] = data
+			delete(files, r.URL.Path)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	port, _ := strconv.Atoi(u.Port())
+	storage, err := CreateWebDAVStorage(u.Hostname(), port, "user", "pass", "root", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage failed: %v", err)
+	}
+
+	// Case 1: Target .fsl already exists -> must NOT send MOVE or DELETE, leaving source untouched.
+	if err := storage.MoveFile(0, "chunks/fd/chunk1", "chunks/fd/chunk1.fsl"); err != nil {
+		t.Fatalf("MoveFile with existing target failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&moveCalls); got != 0 {
+		t.Fatalf("expected 0 MOVE requests when target .fsl exists, got %d", got)
+	}
+	if got := atomic.LoadInt32(&deleteCalls); got != 0 {
+		t.Fatalf("expected 0 DELETE requests when target .fsl exists, got %d", got)
+	}
+	mu.Lock()
+	_, srcExists := files["/root/chunks/fd/chunk1"]
+	_, dstExists := files["/root/chunks/fd/chunk1.fsl"]
+	mu.Unlock()
+	if !srcExists || !dstExists {
+		t.Fatalf("expected both source and target preserved, got srcExists=%v dstExists=%v", srcExists, dstExists)
+	}
+
+	// Case 2: MOVE returns 500 after destination .fsl was created -> stops retrying without deleting source.
+	if err := storage.MoveFile(0, "chunks/fd/chunk2", "chunks/fd/chunk2.fsl"); err != nil {
+		t.Fatalf("MoveFile with 500-after-create failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&moveCalls); got != 1 {
+		t.Fatalf("expected exactly 1 MOVE attempt when destination appears after 500, got %d", got)
+	}
+	if got := atomic.LoadInt32(&deleteCalls); got != 0 {
+		t.Fatalf("expected 0 DELETE requests on 500-after-create, got %d", got)
+	}
+	mu.Lock()
+	_, src2Exists := files["/root/chunks/fd/chunk2"]
+	_, dst2Exists := files["/root/chunks/fd/chunk2.fsl"]
+	mu.Unlock()
+	if !src2Exists || !dst2Exists {
+		t.Fatalf("expected chunk2 and chunk2.fsl both preserved, got srcExists=%v dstExists=%v", src2Exists, dst2Exists)
+	}
+
+	// Case 3: Normal MOVE when destination does not exist -> moves cleanly.
+	if err := storage.MoveFile(0, "chunks/fd/chunk3", "chunks/fd/chunk3.fsl"); err != nil {
+		t.Fatalf("normal MoveFile failed: %v", err)
+	}
+	mu.Lock()
+	_, src3Exists := files["/root/chunks/fd/chunk3"]
+	_, dst3Exists := files["/root/chunks/fd/chunk3.fsl"]
+	mu.Unlock()
+	if src3Exists || !dst3Exists {
+		t.Fatalf("expected chunk3 moved to chunk3.fsl, got srcExists=%v dstExists=%v", src3Exists, dst3Exists)
+	}
+}

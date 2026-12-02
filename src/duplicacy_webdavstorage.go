@@ -44,6 +44,7 @@ var (
 	errWebDAVAuthorizationFailure = errors.New("Authentication failed")
 	errWebDAVMovedPermanently     = errors.New("Moved permanently")
 	errWebDAVNotExist             = errors.New("Path does not exist")
+	errWebDAVDestinationExists    = errors.New("Destination already exists")
 	errWebDAVMaximumBackoff       = errors.New("Maximum backoff reached")
 	errWebDAVMethodNotAllowed     = errors.New("Method not allowed")
 )
@@ -217,6 +218,11 @@ func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, d
 		}
 		LOG_INFO("WEBDAV_RETRY", "URL request '%s %s' returned status code %d", method, uri, response.StatusCode)
 		backoff = storage.retry(backoff)
+		if method == "MOVE" {
+			if exist, _, _, checkErr := storage.GetFileInfo(0, string(data)); checkErr == nil && exist {
+				return nil, nil, response.StatusCode, errWebDAVDestinationExists
+			}
+		}
 	}
 	return nil, nil, 0, errWebDAVMaximumBackoff
 }
@@ -405,8 +411,29 @@ func (storage *WebDAVStorage) DeleteFile(threadIndex int, filePath string) (err 
 
 // MoveFile renames the file.
 func (storage *WebDAVStorage) MoveFile(threadIndex int, from string, to string) (err error) {
+	if from == to {
+		return nil
+	}
+
+	exist, _, _, err := storage.GetFileInfo(threadIndex, to)
+	if err != nil {
+		return err
+	}
+	if exist {
+		LOG_TRACE("WEBDAV_MOVE", "Destination %s already exists; skipping MOVE from %s", to, from)
+		return nil
+	}
+
 	readCloser, _, err := storage.sendRequest("MOVE", from, 0, []byte(to))
 	if err != nil {
+		if err == errWebDAVDestinationExists {
+			LOG_TRACE("WEBDAV_MOVE", "Destination %s created during MOVE retry; skipping remaining retries for %s", to, from)
+			return nil
+		}
+		if exist, _, _, checkErr := storage.GetFileInfo(threadIndex, to); checkErr == nil && exist {
+			LOG_TRACE("WEBDAV_MOVE", "Destination %s exists after MOVE error (%v); ignoring error for %s", to, err, from)
+			return nil
+		}
 		return err
 	}
 	io.Copy(ioutil.Discard, readCloser)
