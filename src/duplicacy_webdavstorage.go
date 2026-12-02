@@ -415,15 +415,6 @@ func (storage *WebDAVStorage) MoveFile(threadIndex int, from string, to string) 
 		return nil
 	}
 
-	exist, _, _, err := storage.GetFileInfo(threadIndex, to)
-	if err != nil {
-		return err
-	}
-	if exist {
-		LOG_TRACE("WEBDAV_MOVE", "Destination %s already exists; skipping MOVE from %s", to, from)
-		return nil
-	}
-
 	readCloser, _, err := storage.sendRequest("MOVE", from, 0, []byte(to))
 	if err != nil {
 		if err == errWebDAVDestinationExists {
