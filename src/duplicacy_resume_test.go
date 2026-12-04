@@ -1638,3 +1638,231 @@ func TestWebDAVStorageCloudDriveUploadResilience(t *testing.T) {
 		t.Fatalf("expected 0 MKCOL calls when confirmed dir chunks/aa hits transient 409, got %d", got)
 	}
 }
+
+func TestWebDAVStorageCloudDriveMoveFallback(t *testing.T) {
+	setTestingT(t)
+	origMkdirDelay := webdavMkdirDelay
+	origRetryBase := webdavRetryBaseMs
+	webdavMkdirDelay = time.Millisecond
+	webdavRetryBaseMs = 1
+	defer func() {
+		webdavMkdirDelay = origMkdirDelay
+		webdavRetryBaseMs = origRetryBase
+	}()
+
+	var mu sync.Mutex
+	dirs := map[string]bool{
+		"/dav/quark/backup/jellyfin":                                    true,
+		"/dav/quark/backup/jellyfin/snapshots":                          true,
+		"/dav/quark/backup/jellyfin/chunks":                             true,
+		"/dav/quark/backup/jellyfin/chunks/6c":                          true,
+		"/dav/quark/backup/jellyfin/chunks/6c/.openlist-copy-stale123":  true,
+		"/dav/baidu/backup/jellyfin":                                    true,
+		"/dav/baidu/backup/jellyfin/snapshots":                          true,
+		"/dav/baidu/backup/jellyfin/chunks":                             true,
+		"/dav/baidu/backup/jellyfin/chunks/6c":                          true,
+	}
+	files := map[string][]byte{
+		"/dav/quark/backup/jellyfin/chunks/6c/chunk1":                        []byte("chunk1-fossilize-payload"),
+		"/dav/quark/backup/jellyfin/chunks/6c/chunk3":                        []byte("chunk3-already-copied"),
+		"/dav/quark/backup/jellyfin/chunks/6c/chunk3.fsl":                    []byte("chunk3-already-copied"),
+		"/dav/quark/backup/jellyfin/chunks/6c/.openlist-backup-stale456":     []byte("stale-backup"),
+		"/dav/baidu/backup/jellyfin/chunks/6c/chunk1":                        []byte("baidu-chunk1"),
+		"/dav/baidu/backup/jellyfin/chunks/6c/chunk2":                        []byte("baidu-chunk2"),
+	}
+
+	var quarkMoveCalls int32
+	var baiduMoveCalls int32
+	var putChunk3FslCalls int32
+	var deleteChunk1Calls int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := strings.TrimSuffix(r.URL.Path, "/")
+
+		switch r.Method {
+		case "PROPFIND":
+			depth := r.Header.Get("Depth")
+			mu.Lock()
+			isDir := dirs[cleanPath]
+			data, isFile := files[cleanPath]
+			if isDir && depth == "1" && (cleanPath == "/dav/quark/backup/jellyfin/chunks" || cleanPath == "/dav/baidu/backup/jellyfin/chunks") {
+				mu.Unlock()
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`+
+					`<D:response><D:href>%s/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`+
+					`<D:response><D:href>%s/6c/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`+
+					`</D:multistatus>`, cleanPath, cleanPath)
+				return
+			}
+			if isDir && depth == "1" && cleanPath == "/dav/quark/backup/jellyfin/chunks/6c" {
+				var resp strings.Builder
+				resp.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
+				resp.WriteString(`<D:response><D:href>/dav/quark/backup/jellyfin/chunks/6c/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`)
+				for d := range dirs {
+					if strings.HasPrefix(d, cleanPath+"/") {
+						resp.WriteString(fmt.Sprintf(`<D:response><D:href>%s/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`, d))
+					}
+				}
+				for f, b := range files {
+					if strings.HasPrefix(f, cleanPath+"/") {
+						resp.WriteString(fmt.Sprintf(`<D:response><D:href>%s</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response>`, f, len(b)))
+					}
+				}
+				resp.WriteString(`</D:multistatus>`)
+				mu.Unlock()
+				w.WriteHeader(http.StatusMultiStatus)
+				w.Write([]byte(resp.String()))
+				return
+			}
+			mu.Unlock()
+
+			if isDir {
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path)
+				return
+			}
+			if isFile {
+				w.WriteHeader(http.StatusMultiStatus)
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>%s</D:href><D:propstat><D:prop><D:getcontentlength>%d</D:getcontentlength><D:resourcetype/></D:prop></D:propstat></D:response></D:multistatus>`, r.URL.Path, len(data))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+
+		case "MKCOL":
+			mu.Lock()
+			dirs[cleanPath] = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+
+		case "MOVE":
+			if strings.HasPrefix(cleanPath, "/dav/quark/") {
+				atomic.AddInt32(&quarkMoveCalls, 1)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			atomic.AddInt32(&baiduMoveCalls, 1)
+			destURL, err := url.Parse(r.Header.Get("Destination"))
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			destClean := strings.TrimSuffix(destURL.Path, "/")
+			mu.Lock()
+			data, ok := files[cleanPath]
+			if !ok {
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			files[destClean] = data
+			delete(files, cleanPath)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+
+		case "GET":
+			mu.Lock()
+			data, ok := files[cleanPath]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write(data)
+
+		case "PUT":
+			if strings.HasSuffix(cleanPath, "/chunk3.fsl") {
+				atomic.AddInt32(&putChunk3FslCalls, 1)
+			}
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			files[cleanPath] = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+
+		case "DELETE":
+			if cleanPath == "/dav/quark/backup/jellyfin/chunks/6c/chunk1" {
+				if atomic.AddInt32(&deleteChunk1Calls, 1) == 1 {
+					// OpenList handleDelete maps transient upstream cloud API errors to 405 Method Not Allowed.
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+			}
+			mu.Lock()
+			_, okFile := files[cleanPath]
+			_, okDir := dirs[cleanPath]
+			delete(files, cleanPath)
+			delete(dirs, cleanPath)
+			mu.Unlock()
+			if !okFile && !okDir {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	// A. Quark skips MOVE from initialization (0 MOVE requests -> 0 new .openlist-copy-* orphans)
+	quarkStorage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/quark/backup/jellyfin", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage(quark) failed: %v", err)
+	}
+	if err := quarkStorage.MoveFile(0, "chunks/6c/chunk1", "chunks/6c/chunk1.fsl"); err != nil {
+		t.Fatalf("quark MoveFile(chunk1) failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&quarkMoveCalls); got != 0 {
+		t.Fatalf("expected 0 MOVE calls on quark mount, got %d", got)
+	}
+
+	// Destination .fsl already exists with matching size -> deletes source without re-uploading.
+	if err := quarkStorage.MoveFile(0, "chunks/6c/chunk3", "chunks/6c/chunk3.fsl"); err != nil {
+		t.Fatalf("quark MoveFile(chunk3) failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&putChunk3FslCalls); got != 0 {
+		t.Fatalf("expected 0 PUT calls when chunk3.fsl already matches size, got %d", got)
+	}
+
+	// ListFiles("chunks/6c") automatically deletes leftover .openlist-copy-* and .openlist-backup-* entries and hides them.
+	listed, _, err := quarkStorage.ListFiles(0, "chunks/6c")
+	if err != nil {
+		t.Fatalf("ListFiles(chunks/6c) failed: %v", err)
+	}
+	for _, item := range listed {
+		if strings.Contains(item, ".openlist-") {
+			t.Fatalf("expected .openlist-* staging entries filtered from ListFiles, got %q", item)
+		}
+	}
+	mu.Lock()
+	if dirs["/dav/quark/backup/jellyfin/chunks/6c/.openlist-copy-stale123"] {
+		t.Errorf("expected leftover .openlist-copy-stale123 dir to be auto-deleted")
+	}
+	if _, ok := files["/dav/quark/backup/jellyfin/chunks/6c/.openlist-backup-stale456"]; ok {
+		t.Errorf("expected leftover .openlist-backup-stale456 file to be auto-deleted")
+	}
+	mu.Unlock()
+
+	// B. Other cloud drive mounts (e.g. baidu) keep native WebDAV MOVE directly.
+	baiduStorage, err := CreateWebDAVStorage(u.Hostname(), port, "share", "pwd", "dav/baidu/backup/jellyfin", true, 1)
+	if err != nil {
+		t.Fatalf("CreateWebDAVStorage(baidu) failed: %v", err)
+	}
+	if err := baiduStorage.MoveFile(0, "chunks/6c/chunk1", "chunks/6c/chunk1.fsl"); err != nil {
+		t.Fatalf("baidu MoveFile(chunk1) failed: %v", err)
+	}
+	if err := baiduStorage.MoveFile(0, "chunks/6c/chunk2", "chunks/6c/chunk2.fsl"); err != nil {
+		t.Fatalf("baidu MoveFile(chunk2) failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&baiduMoveCalls); got != 2 {
+		t.Fatalf("expected native MOVE calls on baidu, got %d", got)
+	}
+	if got := atomic.LoadInt32(&deleteChunk1Calls); got != 2 {
+		t.Fatalf("expected DELETE to retry transient OpenList 405 until real 204, got %d calls", got)
+	}
+}

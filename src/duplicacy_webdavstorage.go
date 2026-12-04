@@ -40,6 +40,7 @@ type WebDAVStorage struct {
 	directoryCacheLock sync.Mutex     // lock for accessing directoryCache
 	mkdirLock          sync.Mutex     // serializes MKCOL calls to avoid concurrent folder creation races
 	chunksDirListed    bool           // true once initial ListFiles("chunks") has populated existing subdirs
+	disableMove        bool           // true for mounts (e.g. quark) that must use GET+PUT+DELETE instead of MOVE
 }
 
 var (
@@ -60,6 +61,9 @@ var (
 func CreateWebDAVStorage(host string, port int, username string, password string, storageDir string, useHTTP bool, threads int) (storage *WebDAVStorage, err error) {
 	if len(storageDir) > 0 && storageDir[len(storageDir)-1] != '/' {
 		storageDir += "/"
+	}
+	if threads <= 0 {
+		threads = 1
 	}
 
 	storage = &WebDAVStorage{
@@ -112,6 +116,7 @@ func CreateWebDAVStorage(host string, port int, username string, password string
 		storage.CreateDirectory(0, dir)
 	}
 	if storage.isCloudDriveProxy() {
+		storage.disableMove = storage.shouldDisableMove()
 		// Pre-warm existing chunk subdirectories so we don't issue redundant MKCOL or PROPFIND requests.
 		if _, _, listErr := storage.ListFiles(0, "chunks"); listErr == nil {
 			storage.chunksDirListed = true
@@ -165,6 +170,16 @@ func (storage *WebDAVStorage) isOSSOrS3SignedProxy() bool {
 func (storage *WebDAVStorage) isCloudDriveProxy() bool {
 	switch storage.firstMountDir() {
 	case "quark", "aliyun", "aliyundrive", "alipan", "baidu", "google", "onedrive", "oss", "s3", "cos", "minio":
+		return true
+	}
+	return false
+}
+
+func (storage *WebDAVStorage) shouldDisableMove() bool {
+	// OpenList v4 WebDAV MOVE creates .openlist-copy-<uuid>/.openlist-backup-<uuid> staging
+	// directories with zero delay, which fails on Quark eventual consistency and leaves orphan dirs.
+	switch storage.firstMountDir() {
+	case "quark":
 		return true
 	}
 	return false
@@ -300,7 +315,8 @@ func (storage *WebDAVStorage) sendRequestWithStatus(method string, uri string, d
 				return nil, nil, response.StatusCode, errWebDAVNotExist
 			}
 		} else if response.StatusCode == 405 {
-			if method != "PUT" || !storage.isCloudDriveProxy() {
+			// OpenList WebDAV handlePut/handleDelete map transient upstream cloud API errors to 405.
+			if (method != "PUT" && method != "DELETE") || !storage.isCloudDriveProxy() {
 				return nil, nil, response.StatusCode, errWebDAVMethodNotAllowed
 			}
 		} else if response.StatusCode == http.StatusRequestedRangeNotSatisfiable {
@@ -455,6 +471,17 @@ func (storage *WebDAVStorage) ListFiles(threadIndex int, dir string) (files []st
 			continue
 		}
 
+		if storage.isCloudDriveProxy() && strings.HasPrefix(dir, "chunks/") {
+			rawName := strings.Trim(file[prefixLength:], "/")
+			if strings.HasPrefix(rawName, ".openlist-copy-") ||
+				strings.HasPrefix(rawName, ".openlist-backup-") ||
+				strings.HasSuffix(rawName, ".openlist_to_delete") {
+				LOG_INFO("WEBDAV_CLEAN", "Removing leftover OpenList staging entry %s", dir+rawName)
+				_ = storage.DeleteFile(threadIndex, dir+rawName)
+				continue
+			}
+		}
+
 		isDir := false
 		size := 0
 		if resourceType, exist := m["resourcetype"]; exist && strings.Contains(resourceType, "collection") {
@@ -499,12 +526,14 @@ func (storage *WebDAVStorage) GetFileInfo(threadIndex int, filePath string) (exi
 	if storage.chunksDirListed && strings.HasPrefix(filePath, "chunks/") {
 		if slash := strings.LastIndex(filePath, "/"); slash > len("chunks") {
 			parent := filePath[:slash]
-			storage.directoryCacheLock.Lock()
-			_, parentExists := storage.directoryCache[parent]
-			storage.directoryCacheLock.Unlock()
-			if !parentExists {
-				// Parent chunk subdirectory hasn't been created yet, so the chunk cannot exist; save a PROPFIND call.
-				return false, false, 0, nil
+			if strings.Count(parent, "/") == 1 {
+				storage.directoryCacheLock.Lock()
+				_, parentExists := storage.directoryCache[parent]
+				storage.directoryCacheLock.Unlock()
+				if !parentExists {
+					// Parent chunk subdirectory hasn't been created yet, so the chunk cannot exist; save a PROPFIND call.
+					return false, false, 0, nil
+				}
 			}
 		}
 	}
@@ -557,6 +586,10 @@ func (storage *WebDAVStorage) MoveFile(threadIndex int, from string, to string) 
 		return nil
 	}
 
+	if storage.disableMove {
+		return storage.moveByCopyAndDelete(threadIndex, from, to)
+	}
+
 	readCloser, _, err := storage.sendRequest("MOVE", from, 0, []byte(to))
 	if err != nil {
 		if err == errWebDAVDestinationExists {
@@ -571,6 +604,88 @@ func (storage *WebDAVStorage) MoveFile(threadIndex int, from string, to string) 
 	}
 	io.Copy(ioutil.Discard, readCloser)
 	readCloser.Close()
+	return nil
+}
+
+func (storage *WebDAVStorage) moveByCopyAndDelete(threadIndex int, from string, to string) error {
+	srcExist, srcIsDir, srcSize, srcErr := storage.GetFileInfo(threadIndex, from)
+	if srcErr != nil {
+		return srcErr
+	}
+	dstExist, dstIsDir, dstSize, dstErr := storage.GetFileInfo(threadIndex, to)
+	if dstErr != nil {
+		return dstErr
+	}
+
+	if !srcExist {
+		if dstExist && !dstIsDir {
+			return nil
+		}
+		return errWebDAVNotExist
+	}
+	if srcIsDir {
+		return fmt.Errorf("cannot move directory %s via copy fallback", from)
+	}
+	if dstExist && !dstIsDir && dstSize == srcSize {
+		if delErr := storage.DeleteFile(threadIndex, from); delErr != nil && delErr != errWebDAVNotExist {
+			return delErr
+		}
+		return nil
+	}
+
+	threads := storage.threads
+	if threads <= 0 {
+		threads = 1
+	}
+
+	var payload []byte
+	for attempt := 0; attempt < 3; attempt++ {
+		readCloser, _, getErr := storage.sendRequest("GET", from, 0, nil)
+		if getErr != nil {
+			if attempt == 2 {
+				return getErr
+			}
+			storage.retry(1 << uint(attempt))
+			continue
+		}
+		var buf bytes.Buffer
+		if srcSize > 0 {
+			buf.Grow(int(srcSize))
+		}
+		_, copyErr := RateLimitedCopy(&buf, readCloser, storage.DownloadRateLimit/threads)
+		readCloser.Close()
+		if copyErr != nil {
+			if attempt == 2 {
+				return copyErr
+			}
+			storage.retry(1 << uint(attempt))
+			continue
+		}
+		if srcSize >= 0 && int64(buf.Len()) != srcSize {
+			sizeErr := fmt.Errorf("incomplete download of %s during move fallback: got %d bytes, expected %d", from, buf.Len(), srcSize)
+			if attempt == 2 {
+				return sizeErr
+			}
+			storage.retry(1 << uint(attempt))
+			continue
+		}
+		payload = buf.Bytes()
+		break
+	}
+
+	if upErr := storage.UploadFile(threadIndex, to, payload); upErr != nil {
+		return upErr
+	}
+
+	if !strings.HasSuffix(to, ".fsl") && webdavMkdirDelay > 0 {
+		// OpenList handleDelete calls fs.List(parentPath, Refresh: true). When resurrecting a fossil back
+		// to an active chunk, wait for cloud eventual consistency before DELETE refreshes parent dirCache.
+		time.Sleep(webdavMkdirDelay)
+	}
+
+	if delErr := storage.DeleteFile(threadIndex, from); delErr != nil && delErr != errWebDAVNotExist {
+		return delErr
+	}
 	return nil
 }
 
